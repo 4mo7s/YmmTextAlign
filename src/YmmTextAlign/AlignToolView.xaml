@@ -65,8 +65,8 @@
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                 <TextBlock Text="横余白 (px)" Margin="4,0"/>
                 <TextBlock Text="縦余白 (px)" Grid.Column="1" Margin="4,0"/>
-                <TextBox x:Name="HorizontalMarginBox" Grid.Row="1" Text="{Binding HorizontalMargin, Mode=OneWay}" AutomationProperties.Name="横余白"/>
-                <TextBox x:Name="VerticalMarginBox" Grid.Row="1" Grid.Column="1" Text="{Binding VerticalMargin, Mode=OneWay}" AutomationProperties.Name="縦余白"/>
+                <TextBox x:Name="HorizontalMarginBox" Grid.Row="1" Text="{Binding HorizontalMargin, Mode=OneWay}" AutomationProperties.Name="横余白" ToolTip="マイナス値で画面端の外側へ配置できます。"/>
+                <TextBox x:Name="VerticalMarginBox" Grid.Row="1" Grid.Column="1" Text="{Binding VerticalMargin, Mode=OneWay}" AutomationProperties.Name="縦余白" ToolTip="マイナス値で画面端の外側へ配置できます。"/>
             </Grid>
             <Expander Header="横・縦だけを整列" Foreground="#EEEEEE" Margin="3,2,3,5">
                 <StackPanel>

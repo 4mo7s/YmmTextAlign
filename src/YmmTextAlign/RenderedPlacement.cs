@@ -72,10 +72,11 @@ internal static class RenderedPlacement
             var high = size / 2 - margin;
             if (!double.IsFinite(start) || !double.IsFinite(end))
                 throw new InvalidOperationException("エフェクト適用後の描画範囲を取得できません");
-            if (end - start > high - low)
-                throw new InvalidOperationException("エフェクトを含む描画全体が余白内に収まりません");
-            return anchor ? Math.Clamp(0, low - start, high - end)
-                : Target(direction, size, margin) - Feature(start, end, direction);
+            // Oversized text can still align one requested edge or its center.
+            // In anchor mode there is no translation that fits both edges; keep
+            // the requested anchor coordinate instead of rejecting the item.
+            return !anchor ? Target(direction, size, margin) - Feature(start, end, direction)
+                : end - start > high - low ? 0 : Math.Clamp(0, low - start, high - end);
         }
         bool TryMove(double nx, double ny, double previousError, out Point next, double improvement = 0.8)
         {

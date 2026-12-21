@@ -30,7 +30,7 @@ foreach ($reference in $pluginAssembly.GetReferencedAssemblies()) {
     }
 }
 $versionNote = Join-Path $dist 'BUILT_FOR_YMM4.txt'
-"YmmTextAlign $($pluginAssembly.GetName().Version.ToString(3))`nBuilt against YMM4 $ymmAssemblyVersion`nnet10.0-windows / x64" | Set-Content -LiteralPath $versionNote -Encoding utf8
+"テキスト整列プラグイン $($pluginAssembly.GetName().Version.ToString(2))`nBuilt against YMM4 $ymmAssemblyVersion`nnet10.0-windows / x64" | Set-Content -LiteralPath $versionNote -Encoding utf8
 $package = Join-Path $dist 'YmmTextAlign.ymme'
 $temporaryPackage = Join-Path $dist ([guid]::NewGuid().ToString() + '.ymme')
 Add-Type -AssemblyName System.IO.Compression.FileSystem

@@ -13,9 +13,10 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
     private bool changeTextAlignment;
     private double horizontalMargin = 80;
     private double verticalMargin = 80;
-    private string status = "テキストを選択してください";
+    private const string SelectionHint = "テキスト・ボイス・図形・画像・立ち絵・動画を選択してください";
+    private string status = SelectionHint;
 
-    public string Title => "テキスト整列 v0.3.0";
+    public string Title => "テキスト整列 v0.4";
     public bool CanSuspend => true;
     public event PropertyChangedEventHandler? PropertyChanged;
     public event EventHandler<CreateNewToolViewRequestedEventArgs>? CreateNewToolViewRequested { add { } remove { } }
@@ -28,7 +29,7 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
     public void SetTimelineToolInfo(TimelineToolInfo toolInfo)
     {
         info = toolInfo;
-        Status = "テキストを選択してください";
+        Status = SelectionHint;
     }
     public ToolState SaveState() => new() { Title = Title };
     public void LoadState(ToolState stateData) { }
@@ -38,8 +39,8 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
     {
         if (!double.TryParse(horizontal, NumberStyles.Float, CultureInfo.CurrentCulture, out var x) ||
             !double.TryParse(vertical, NumberStyles.Float, CultureInfo.CurrentCulture, out var y) ||
-            !double.IsFinite(x) || !double.IsFinite(y) || x < 0 || y < 0)
-        { Status = "余白は0以上の数値で指定してください"; return false; }
+            !double.IsFinite(x) || !double.IsFinite(y))
+        { Status = "余白は有効な数値で指定してください（マイナス値も使用できます）"; return false; }
         HorizontalMargin = x;
         VerticalMargin = y;
         return true;
@@ -55,18 +56,23 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
 
         var timeline = info.Timeline;
         if (!double.IsFinite(HorizontalMargin) || !double.IsFinite(VerticalMargin) ||
-            HorizontalMargin < 0 || VerticalMargin < 0 ||
             HorizontalMargin >= timeline.VideoInfo.Width / 2.0 ||
             VerticalMargin >= timeline.VideoInfo.Height / 2.0)
-        { Status = "余白は0以上、画面の半分未満にしてください"; return false; }
-        var selected = timeline.SelectedItems.OfType<TextItem>().Where(x => !x.IsLocked).ToArray();
-        if (selected.Length == 0) { Status = "編集可能なテキストを選択してください"; return false; }
+        { Status = "余白は画面の幅・高さの半分未満の数値にしてください（マイナス可）"; return false; }
+        var selected = timeline.SelectedItems.OfType<IVideoItem>().Where(AlignmentTarget.CanAlign).ToArray();
+        if (selected.Length == 0)
+        {
+            Status = timeline.SelectedItems.Any(i => i is TachieFaceItem)
+                ? "立ち絵を移動するには、立ち絵本体を選択してください"
+                : "ロックされていない" + SelectionHint;
+            return false;
+        }
 
         var plans = new List<Placement>();
         var skipped = new List<string>();
         try
         {
-            using var renderer = new RenderedTextBounds();
+            using var renderer = new RenderedItemBounds();
             foreach (var item in selected)
             {
                 try
@@ -74,18 +80,53 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
                     var frame = timeline.CurrentFrame >= item.Frame && timeline.CurrentFrame < item.Frame + item.Length
                         ? timeline.CurrentFrame - item.Frame : 0;
                     var fps = timeline.VideoInfo.FPS;
-                    var point = ChangeTextAlignment && horizontal.HasValue
-                        ? TextAlignment.WithHorizontal(item.BasePoint, horizontal.Value) : item.BasePoint;
-                    var x = item.X.GetValue(frame, item.Length, fps);
-                    var y = item.Y.GetValue(frame, item.Length, fps);
-                    using var session = renderer.CreateSession(item, point, frame, timeline, info.Scenes);
-                    var position = RenderedPlacement.Solve(session.Measure, x, y, horizontal, vertical,
-                        timeline.VideoInfo.Width, timeline.VideoInfo.Height, HorizontalMargin, VerticalMargin, AnchorPointBasis);
+                    var target = new AlignmentTarget(item);
+                    var x = target.X(frame, fps);
+                    var y = target.Y(frame, fps);
+                    using var prepared = target.Prepare(ChangeTextAlignment ? horizontal : null);
+                    using var session = renderer.CreateSession(prepared, frame, timeline, info.Scenes);
+                    var offset = prepared.Effects.LastOrDefault() as AlignmentOffsetEffect;
+                    if (offset is { IsEnabled: true })
+                    {
+                        plans.Add(OffsetPlacement(offset, false));
+                        continue;
+                    }
+                    System.Windows.Point position;
+                    try
+                    {
+                        // Seed geometry tracking at the current item position.
+                        session.Measure(x, y);
+                        position = RenderedPlacement.Solve(session.Measure, x, y, horizontal, vertical,
+                            timeline.VideoInfo.Width, timeline.VideoInfo.Height, HorizontalMargin, VerticalMargin, AnchorPointBasis);
+                    }
+                    catch (Exception) when (session.HasPositionDependentGeometry)
+                    {
+                        plans.Add(OffsetPlacement(new AlignmentOffsetEffect(), true));
+                        continue;
+                    }
                     var dx = horizontal.HasValue ? position.X - x : 0;
                     var dy = vertical.HasValue ? position.Y - y : 0;
                     if (!double.IsFinite(dx) || !double.IsFinite(dy))
                         throw new InvalidOperationException("座標が無効です");
-                    plans.Add(new Placement(item, point, dx, dy));
+                    plans.Add(new Placement(target, prepared.TextSettings, dx, dy, null, false));
+
+                    Placement OffsetPlacement(AlignmentOffsetEffect correction, bool append)
+                    {
+                        var currentX = x + (append ? 0 : correction.X.GetValue(frame, item.Length, fps));
+                        var currentY = y + (append ? 0 : correction.Y.GetValue(frame, item.Length, fps));
+                        // Correct after the item's own effects, before face effects.
+                        // An existing correction is already in the measured chain.
+                        var corrected = RenderedPlacement.Solve((cx, cy) => session.MeasureWithOffset(x, y, cx - currentX, cy - currentY),
+                            currentX, currentY, horizontal, vertical, timeline.VideoInfo.Width, timeline.VideoInfo.Height,
+                            HorizontalMargin, VerticalMargin, AnchorPointBasis);
+                        var dx = horizontal.HasValue ? corrected.X - currentX : 0;
+                        var dy = vertical.HasValue ? corrected.Y - currentY : 0;
+                        if (!double.IsFinite(dx) || !double.IsFinite(dy) ||
+                            Math.Abs(correction.X.GetValue(frame, item.Length, fps) + dx) > 100000 ||
+                            Math.Abs(correction.Y.GetValue(frame, item.Length, fps) + dy) > 100000)
+                            throw new InvalidOperationException("位置補正が設定可能な範囲を超えました");
+                        return new Placement(target, prepared.TextSettings, dx, dy, correction, append);
+                    }
                 }
                 catch (Exception ex) { skipped.Add(ex.GetBaseException().Message); }
             }
@@ -104,16 +145,23 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
         info.UndoRedoManager.Record();
         foreach (var plan in plans)
         {
-            plan.Item.BasePoint = plan.Point;
-            if (horizontal.HasValue) plan.Item.X.AddToEachValues(plan.Dx);
-            if (vertical.HasValue) plan.Item.Y.AddToEachValues(plan.Dy);
+            plan.Target.Apply(plan.TextSettings, plan.Offset is null ? plan.Dx : 0, plan.Offset is null ? plan.Dy : 0,
+                horizontal.HasValue, vertical.HasValue);
+            if (plan.Offset is not null)
+            {
+                if (plan.AppendOffset) plan.Target.AppendOffset(plan.Offset);
+                if (horizontal.HasValue) plan.Offset.X.AddToEachValues(plan.Dx);
+                if (vertical.HasValue) plan.Offset.Y.AddToEachValues(plan.Dy);
+            }
         }
         info.UndoRedoManager.Record();
         Status = skipped.Count == 0 ? $"{plans.Count}件を{(AnchorPointBasis ? "アンカーポイント" : "外形")}基準で整列しました"
             : $"{plans.Count}件を整列、{skipped.Count}件は変更なし: {string.Join(" / ", skipped.Distinct())}";
+        if (plans.Any(p => p.Offset is not null)) Status += "（位置補正エフェクトを使用）";
         return true;
     }
 
-    private sealed record Placement(TextItem Item, BasePoint Point, double Dx, double Dy);
+    private sealed record Placement(AlignmentTarget Target, TextItem? TextSettings, double Dx, double Dy,
+        AlignmentOffsetEffect? Offset, bool AppendOffset);
     private void Notify([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
