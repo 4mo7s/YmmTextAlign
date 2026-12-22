@@ -18,17 +18,22 @@ internal sealed class RenderedItemBounds : IDisposable
     private readonly GraphicsDevices devices;
     private readonly IGraphicsDevicesAndContext context;
 
-    internal RenderedItemBounds()
+    internal RenderedItemBounds(GraphicsDevices devices)
     {
-        devices = new GraphicsDevices();
-        try { context = devices.CreateContext(); }
-        catch { devices.Dispose(); throw; }
+        this.devices = devices;
+        context = devices.CreateContext();
     }
 
     internal Session CreateSession(PreparedItem prepared, int frame, Timeline timeline, Scenes scenes) =>
         new(devices, context, prepared, frame, timeline, scenes);
 
-    public void Dispose() { context.Dispose(); devices.Dispose(); }
+    public void Dispose()
+    {
+        // Sources return decoded files to a path-based cache when disposed.
+        // Do not keep files open or reuse stale content after an overwrite.
+        try { context.Dispose(); }
+        finally { devices.CacheProvider.Clear(); }
+    }
 
     internal sealed class Session : IDisposable
     {
@@ -193,13 +198,10 @@ internal sealed class RenderedItemBounds : IDisposable
                 (referenceBounds.Value.Width >= 1 && bounds.Width < 1 ||
                  referenceBounds.Value.Height >= 1 && bounds.Height < 1))
                 throw new InvalidOperationException("位置の変更で1px未満に縮小されるため、座標だけでは整列できません");
-            if (measurePixels)
-            {
-                lastMeasurement = (x, y, offsetX, offsetY, visible);
-                return visible;
-            }
-            bounds.Inflate(1, 1);
-            return bounds;
+            if (!measurePixels) bounds.Inflate(1, 1);
+            var result = measurePixels ? visible : bounds;
+            lastMeasurement = (x, y, offsetX, offsetY, result);
+            return result;
         }
 
         private double Value(Animation animation) => animation.GetValue(frame, video.Length, fps);

@@ -1,14 +1,16 @@
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.Plugin;
 using YukkuriMovieMaker.Project.Items;
 
 namespace YmmTextAlign;
 
-public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel, INotifyPropertyChanged
+public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel, INotifyPropertyChanged, IDisposable
 {
     private TimelineToolInfo? info;
+    private GraphicsDevices? devices;
     private bool anchorPointBasis;
     private bool changeTextAlignment;
     private double horizontalMargin = 80;
@@ -16,7 +18,7 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
     private const string SelectionHint = "テキスト・ボイス・図形・画像・立ち絵・動画を選択してください";
     private string status = SelectionHint;
 
-    public string Title => "テキスト整列 v0.4";
+    public string Title { get; } = $"テキスト整列 v{typeof(AlignToolViewModel).Assembly.GetName().Version!.ToString(2)}";
     public bool CanSuspend => true;
     public event PropertyChangedEventHandler? PropertyChanged;
     public event EventHandler<CreateNewToolViewRequestedEventArgs>? CreateNewToolViewRequested { add { } remove { } }
@@ -34,6 +36,20 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
     public ToolState SaveState() => new() { Title = Title };
     public void LoadState(ToolState stateData) { }
     public void ReportFailure(Exception exception) => Status = $"整列に失敗しました: {exception.GetBaseException().Message}";
+
+    // YMM4 disposes the tool view model on close or suspension.
+    public void Dispose()
+    {
+        info = null;
+        ReleaseDevices();
+    }
+
+    private void ReleaseDevices()
+    {
+        var current = devices;
+        devices = null;
+        current?.Dispose();
+    }
 
     public bool TrySetMargins(string horizontal, string vertical)
     {
@@ -70,9 +86,12 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
 
         var plans = new List<Placement>();
         var skipped = new List<string>();
+        var resetDevices = false;
         try
         {
-            using var renderer = new RenderedItemBounds();
+            // The device is expensive to create. Only the panel owns it.
+            // Contexts, decoded media and measurements last for one click.
+            using var renderer = new RenderedItemBounds(devices ??= new GraphicsDevices());
             foreach (var item in selected)
             {
                 try
@@ -94,8 +113,8 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
                     System.Windows.Point position;
                     try
                     {
-                        // Seed geometry tracking at the current item position.
-                        session.Measure(x, y);
+                        // Non-anchor solves already start at the current position.
+                        if (AnchorPointBasis) session.Measure(x, y);
                         position = RenderedPlacement.Solve(session.Measure, x, y, horizontal, vertical,
                             timeline.VideoInfo.Width, timeline.VideoInfo.Height, HorizontalMargin, VerticalMargin, AnchorPointBasis);
                     }
@@ -128,13 +147,25 @@ public sealed class AlignToolViewModel : IToolViewModel, ITimelineToolViewModel,
                         return new Placement(target, prepared.TextSettings, dx, dy, correction, append);
                     }
                 }
-                catch (Exception ex) { skipped.Add(ex.GetBaseException().Message); }
+                catch (Exception ex)
+                {
+                    var cause = ex.GetBaseException();
+                    skipped.Add(cause.Message);
+                    // A single faulty source should not cancel the other placements.
+                    resetDevices |= cause is SharpGen.Runtime.SharpGenException;
+                }
             }
         }
         catch (Exception ex)
         {
+            resetDevices = true;
             Status = $"描画の準備に失敗しました: {ex.GetBaseException().Message}";
             return false;
+        }
+        finally
+        {
+            // Release only after the click's contexts and sources are gone.
+            if (resetDevices) ReleaseDevices();
         }
         if (plans.Count == 0)
         {

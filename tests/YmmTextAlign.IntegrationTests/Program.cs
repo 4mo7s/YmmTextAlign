@@ -25,26 +25,37 @@ using FrameTime = YukkuriMovieMaker.Player.Video.FrameTime;
 using TextStyle = YukkuriMovieMaker.Project.Items.Style;
 using Rect = System.Windows.Rect;
 
-internal static class Program
+internal static partial class Program
 {
     private static int checks;
     private static bool effectsOnly;
+    private static string? aspectPluginPath;
     [STAThread]
     private static void Main(string[] args)
     {
         effectsOnly = args.Contains("--effects-only");
+        aspectPluginPath = args.FirstOrDefault(a => a.StartsWith("--aspect-plugin="))?["--aspect-plugin=".Length..];
         var directory = Path.GetFullPath(args.FirstOrDefault(a => !a.StartsWith("--")) ?? @"C:\YukkuriMovieMaker4_Lite");
         AssemblyLoadContext.Default.Resolving += (_, name) => {
             var path = Path.Combine(directory, name.Name + ".dll");
             return File.Exists(path) ? AssemblyLoadContext.Default.LoadFromAssemblyPath(path) : null;
         };
-        Run();
-        Console.WriteLine($"PASS: {checks} assertions (YMM4 4.53.0.1 rendering, alignment, history, UI)");
+        if (args.Contains("--reproduce-aspect")) { ReproduceAspect(directory); return; }
+        if (args.Contains("--benchmark")) { Benchmark(); return; }
+        if (args.Contains("--voice-only")) RunVoiceCaptions();
+        else if (args.Contains("--margins-only")) RunNegativeMargins();
+        else if (args.Contains("--long-text-only")) RunLongTextAndAspect();
+        else if (args.Contains("--visual-only")) { VisualItemTests(); PortraitTests(); }
+        else if (args.Contains("--portrait-only")) PortraitTests();
+        else Run();
+        Console.WriteLine($"PASS: {checks} assertions (YMM4 {typeof(TextItem).Assembly.GetName().Version})");
     }
 
     private static void Run()
     {
-        Check(typeof(TextItem).Assembly.GetName().Version == new Version(4, 53, 0, 1), "host version");
+        Check(typeof(TextItem).Assembly.GetName().Version ==
+            System.Reflection.AssemblyName.GetAssemblyName(Path.Combine(AppContext.BaseDirectory, "YukkuriMovieMaker.dll")).Version,
+            "host assembly matches the test directory");
         var timeline = new Timeline();
         timeline.VideoInfo.Width = 1920;
         timeline.VideoInfo.Height = 1080;
@@ -52,7 +63,11 @@ internal static class Program
         var scenes = new Scenes(true);
         var undo = new UndoRedoManager();
         undo.Subscribe(timeline);
-        var vm = new AlignToolViewModel();
+        using var vm = new AlignToolViewModel();
+        vm.LoadState(new ToolState { Title = "テキスト整列 v0.4" });
+        var version = typeof(AlignToolViewModel).Assembly.GetName().Version!.ToString(2);
+        Check(vm.Title == $"テキスト整列 v{version}" && vm.SaveState().Title == vm.Title,
+            "a restored panel uses and persists the installed version");
         vm.SetTimelineToolInfo(new TimelineToolInfo(timeline, scenes, undo, new AsyncAwaitStatus()));
         using var raster = new Raster(timeline, scenes);
 
@@ -269,7 +284,11 @@ internal static class Program
         timeline.CurrentFrame = 0;
 
         var oversized = Select(new string('W', 100));
-        Check(!vm.Align(0, 0) && Value(oversized.X, oversized) == 0, "oversize rejected without movement");
+        var oversizedWidth = raster.Bounds(oversized).Width;
+        Check(vm.Align(0, 0), "oversized text still aligns the requested edge: " + vm.Status);
+        var oversizedBounds = raster.Bounds(oversized);
+        Check(Math.Abs(oversizedBounds.Left + 880) <= 2 && Math.Abs(oversizedBounds.Width - oversizedWidth) <= 2,
+            "oversized text aligns without shrinking and can extend beyond the opposite edge");
         Check(!vm.TrySetMargins("NaN", "0"), "invalid margin rejected");
         vm.HorizontalMargin = 80;
         vm.VerticalMargin = 80;
@@ -300,6 +319,11 @@ internal static class Program
         Check(vm.Status.Contains("整列しました"), "UI click reaches alignment");
         raster.CheckPixels(preview, true, true, 80, 80);
         Console.WriteLine("PASS: responsive WPF panel and click handler");
+        RunVoiceCaptions();
+        RunNegativeMargins();
+        RunLongTextAndAspect();
+        VisualItemTests();
+        PortraitTests();
     }
 
     private static string VerticalPart(BasePoint point) => point.ToString().EndsWith("Top") ? "Top" : point.ToString().EndsWith("Bottom") ? "Bottom" : "Center";
@@ -356,28 +380,29 @@ internal sealed class Raster : IDisposable
         scene = new Scene(timeline, scenes, Array.Empty<Guid>());
         context = devices.CreateContext();
     }
-    private RenderedSample Render(TextItem item)
+    private RenderedSample Render(IItem item)
     {
+        var video = (IVideoItem)item;
         var fps = timeline.VideoInfo.FPS;
         var frame = timeline.CurrentFrame - item.Frame;
         var desc = new TimelineItemSourceDescription(new TimelineSourceDescription(
             new System.Drawing.Size(timeline.VideoInfo.Width, timeline.VideoInfo.Height),
             new FrameTime(timeline.CurrentFrame, fps), new FrameTime(item.Frame + item.Length, fps), fps,
             TimelineSourceUsage.Paused, scene.ID, scene.AllScenesWithParentScenesInfo), frame, item.Length, item.Layer);
-        var source = item.CreateVideoSource(devices, scene);
+        var source = video.CreateVideoSource(devices, scene);
         var sample = new RenderedSample(source);
         source.Update(desc);
         for (var i = 0; i < source.Outputs.Count; i++)
         {
             var output = source.Outputs[i];
-            var drawing = new DrawDescription(new Vector3((float)item.X.GetValue(frame,item.Length,fps),
-                (float)item.Y.GetValue(frame,item.Length,fps),(float)item.Z.GetValue(frame,item.Length,fps)) + new Vector3(output.DrawingOffset,0), output.Center,
-                new Vector2((float)item.Zoom.GetValue(frame,item.Length,fps)/100),
-                new Vector3(0,0,(float)item.Rotation.GetValue(frame,item.Length,fps)), Matrix4x4.Identity,
+            var drawing = new DrawDescription(new Vector3((float)video.X.GetValue(frame,item.Length,fps),
+                (float)video.Y.GetValue(frame,item.Length,fps),(float)video.Z.GetValue(frame,item.Length,fps)) + new Vector3(output.DrawingOffset,0), output.Center,
+                new Vector2((float)video.Zoom.GetValue(frame,item.Length,fps)/100),
+                new Vector3(0,0,(float)video.Rotation.GetValue(frame,item.Length,fps)), Matrix4x4.Identity,
                 (Vortice.Direct2D1.InterpolationMode)SettingsBase<YMMSettings>.Default.GetZoomMode(),
-                1, item.IsInverted, ImmutableList<VideoEffectController>.Empty);
+                1, video.IsInverted, ImmutableList<VideoEffectController>.Empty);
             var image = output.Output;
-            foreach (var effect in item.VideoEffects.Where(e => e.IsEnabled))
+            foreach (var effect in video.VideoEffects.Where(e => e.IsEnabled))
             {
                 var processor = effect.CreateVideoEffect(context);
                 sample.Processors.Add(processor);
@@ -390,7 +415,7 @@ internal sealed class Raster : IDisposable
         }
         return sample;
     }
-    internal Rect Bounds(TextItem item)
+    internal Rect Bounds(IItem item)
     {
         using var source = Render(item);
         var result = Rect.Empty;
@@ -401,11 +426,15 @@ internal sealed class Raster : IDisposable
         }
         return result;
     }
-    private byte[] Pixels(TextItem item, out int width, out int height)
+    internal byte[] Pixels(IItem item, out int width, out int height)
     {
         width = timeline.VideoInfo.Width + Padding * 2;
         height = timeline.VideoInfo.Height + Padding * 2;
         using var source = Render(item);
+        return DrawPixels(context, source.Outputs.Select(output => output.DrawingEffect.Output), width, height);
+    }
+    internal static byte[] DrawPixels(IGraphicsDevicesAndContext context, IEnumerable<ID2D1Image> images, int width, int height)
+    {
         var dc = context.DeviceContext;
         var format = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied);
         using var target = dc.CreateBitmap(new SizeI(width,height),IntPtr.Zero,0,new BitmapProperties1(format,96,96,BitmapOptions.Target));
@@ -414,7 +443,7 @@ internal sealed class Raster : IDisposable
         dc.Transform = Matrix3x2.CreateTranslation(width/2f,height/2f);
         dc.BeginDraw();
         dc.Clear(new Color4(0,0,0,0));
-        foreach (var output in source.Outputs) dc.DrawImage(output.DrawingEffect.Output);
+        foreach (var image in images) dc.DrawImage(image);
         dc.EndDraw();
         dc.Target = null;
         dc.Transform = Matrix3x2.Identity;
@@ -428,7 +457,7 @@ internal sealed class Raster : IDisposable
         }
         finally { cpu.Unmap(); }
     }
-    internal void CheckPixels(TextItem item, bool horizontal, bool vertical, double marginX, double marginY)
+    internal void CheckPixels(IItem item, bool horizontal, bool vertical, double marginX, double marginY)
     {
         var bytes = Pixels(item,out var width,out var height);
         var left=width; var top=height; var right=-1; var bottom=-1;
@@ -440,7 +469,7 @@ internal sealed class Raster : IDisposable
         Program.Check(!horizontal || (left>=Padding+marginX && right<width-Padding-marginX),$"horizontal pixels within margin: {left}..{right}");
         Program.Check(!vertical || (top>=Padding+marginY && bottom<height-Padding-marginY),$"vertical pixels within margin: {top}..{bottom}");
     }
-    internal void Save(TextItem item,string path)
+    internal void Save(IItem item,string path)
     {
         var bytes=Pixels(item,out var width,out var height);
         Program.SavePng(BitmapSource.Create(width,height,96,96,PixelFormats.Pbgra32,null,bytes,width*4),path);
